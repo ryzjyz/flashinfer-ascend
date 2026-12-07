@@ -194,12 +194,24 @@ ge::graphStatus MlaPrologTiling(gert::TilingContext *context)
 
     uint32_t projectionSplits = 1;
     uint32_t narrowM = 0;
-    if (t <= kSplitProjectionMaxT) {
-        projectionSplits = kProjectionSplitsSmall;
-    } else if (t <= kNarrowProjectionMaxT) {
-        narrowM = 1;
-    } else if (t <= kSplitProjectionMidMaxT) {
-        projectionSplits = kProjectionSplitsMid;
+    if (aicNum == 20U) {
+        // Twenty-AIC production: both verified tiers avoid a 21-item 20+1
+        // tail wave. T<=128 uses balanced K={2560,2560}; 128<T<=192 uses
+        // native M128 split1. Other T values keep split1/M128.
+        if (t <= kSplitProjectionMaxT) {
+            projectionSplits = 2;
+        }
+    } else {
+        // Twenty-four AIC and every other core count preserve PR16 exactly.
+        // In particular, the 21-item M64 tier fits one 24-AIC wave and avoids
+        // the regressions caused by unconditionally disabling narrowM.
+        if (t <= kSplitProjectionMaxT) {
+            projectionSplits = kProjectionSplitsSmall;
+        } else if (t <= kNarrowProjectionMaxT) {
+            narrowM = 1;
+        } else if (t <= kSplitProjectionMidMaxT) {
+            projectionSplits = kProjectionSplitsMid;
+        }
     }
 
     MlaPrologTilingData *data = context->GetTilingData<MlaPrologTilingData>();
