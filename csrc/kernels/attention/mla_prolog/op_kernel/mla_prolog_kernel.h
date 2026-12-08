@@ -655,6 +655,10 @@ struct NormQuantKernel {
             (params.t + pipeChunkRows - 1U) / pipeChunkRows;
         Arch::CrossCoreFlag chunkQa{kE1ChunkQaFlag};
         Arch::CrossCoreFlag chunkKv{kE1ChunkKvFlag};
+        // Flag 5 is kNormReadyFlag. Raise it after the Q rows are quantized and
+        // before the KV RMSNorm, so AIC QuantMatmul overlaps that KV work.
+        // Every AIV sets it once; AIC waits it once after DualProjection.
+        Arch::CrossCoreFlag quantReady{5};
         if (!pipeOn) {
             Arch::CrossCoreFlag projectionReady{4};
             Arch::CrossCoreWaitFlag(projectionReady);
@@ -664,6 +668,10 @@ struct NormQuantKernel {
         const uint32_t qaSegments = pipeOn ? pipeChunks : 1U;
         for (uint32_t seg = 0; seg <= qaSegments; ++seg) {
             const bool isQ = seg < qaSegments;
+            if (!isQ) {
+                Arch::CrossCoreBarrier<0x0, PIPE_MTE3>();
+                Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(quantReady);
+            }
             if (pipeOn) {
                 if (isQ) {
                     Arch::CrossCoreWaitFlag(chunkQa);
@@ -690,7 +698,8 @@ struct NormQuantKernel {
             const uint64_t rowBase =
                 static_cast<uint64_t>(row) * kMaxProjectionSplits * dim;
             const bool multiSplit = params.projectionSplits > 1U;
-            const uint32_t vectorChunks = (dim + 511U) / 512U;
+            const uint32_t vectorChunkSize = params.headNum == 1U ? 2048U : 512U;
+            const uint32_t vectorChunks = (dim + vectorChunkSize - 1U) / vectorChunkSize;
             if (multiSplit) {
                 AscendC::DataCopy(
                     mergeBuf, gmProjection[rowBase],
@@ -699,8 +708,8 @@ struct NormQuantKernel {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2V);
             }
             for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                const uint32_t start = chunkId * 512U;
-                const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                const uint32_t start = chunkId * vectorChunkSize;
+                const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                 if (!multiSplit) {
                     // P == 1: exactly one partial, plain contiguous row copy
                     // into `fp` (bit-identical to the pre-interleave path).
@@ -727,16 +736,16 @@ struct NormQuantKernel {
             AscendC::PipeBarrier<PIPE_V>();
             if (params.t == 1U) {
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Muls(
                         fp[start], fp[start], kProjectionUlpGuard, count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
             }
             for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                const uint32_t start = chunkId * 512U;
-                const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                const uint32_t start = chunkId * vectorChunkSize;
+                const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                 AscendC::Cast(
                     rowBf16[start], fp[start], AscendC::RoundMode::CAST_RINT, count);
             }
@@ -744,8 +753,8 @@ struct NormQuantKernel {
 
             if (isQ && params.t > 1U) {
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Muls(
                         fp[start], fp[start], kProjectionGeneralGuard, count);
                     AscendC::Cast(
@@ -753,8 +762,8 @@ struct NormQuantKernel {
                 }
                 AscendC::PipeBarrier<PIPE_V>();
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Cast(
                         fp[start], normBf16[start], AscendC::RoundMode::CAST_NONE, count);
                     AscendC::Mul(tmp[start], fp[start], fp[start], count);
@@ -762,16 +771,16 @@ struct NormQuantKernel {
                 AscendC::PipeBarrier<PIPE_V>();
             }
             for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                const uint32_t start = chunkId * 512U;
-                const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                const uint32_t start = chunkId * vectorChunkSize;
+                const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                 AscendC::Cast(
                     fp[start], rowBf16[start], AscendC::RoundMode::CAST_NONE, count);
             }
             AscendC::PipeBarrier<PIPE_V>();
             if (!isQ || params.t == 1U) {
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Mul(tmp[start], fp[start], fp[start], count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
@@ -795,8 +804,8 @@ struct NormQuantKernel {
             AscendC::SetFlag<AscendC::HardEvent::S_V>(sV);
             AscendC::WaitFlag<AscendC::HardEvent::S_V>(sV);
             for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                const uint32_t start = chunkId * 512U;
-                const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                const uint32_t start = chunkId * vectorChunkSize;
+                const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                 AscendC::Muls(fp[start], fp[start], rstd, count);
                 AscendC::Mul(
                     fp[start], fp[start],
@@ -804,8 +813,8 @@ struct NormQuantKernel {
             }
             AscendC::PipeBarrier<PIPE_V>();
             for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                const uint32_t start = chunkId * 512U;
-                const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                const uint32_t start = chunkId * vectorChunkSize;
+                const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                 AscendC::Cast(
                     normBf16[start], fp[start], AscendC::RoundMode::CAST_RINT, count);
             }
@@ -813,15 +822,15 @@ struct NormQuantKernel {
 
             if (isQ) {
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Cast(
                         fp[start], normBf16[start], AscendC::RoundMode::CAST_NONE, count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Abs(tmp[start], fp[start], count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
@@ -848,21 +857,21 @@ struct NormQuantKernel {
                 AscendC::WaitFlag<AscendC::HardEvent::S_V>(sV);
                 if (rowMax == 0.0F) {
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Duplicate(fp[start], 0.0F, count);
                     }
                 } else {
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Muls(fp[start], fp[start], quantMultiplier, count);
                     }
                 }
                 AscendC::PipeBarrier<PIPE_V>();
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Cast(
                         quantInt32[start], fp[start],
                         AscendC::RoundMode::CAST_RINT, count);
@@ -871,16 +880,16 @@ struct NormQuantKernel {
                 AscendC::SetDeqScale(half(1.0F));
                 AscendC::PipeBarrier<PIPE_V>();
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Cast(
                         quantHalf[start], quantInt32[start],
                         AscendC::RoundMode::CAST_ROUND, count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Cast(
                         quantInt8[start], quantHalf[start],
                         AscendC::RoundMode::CAST_TRUNC, count);
@@ -1645,8 +1654,8 @@ struct UnifiedMlaPrologKernel {
     {
         NormQuantKernel normQuant;
         normQuant.template operator()<AscendC::AIV>(params.normQuant);
-        Arch::CrossCoreBarrier<0x0, PIPE_MTE3>();
-        Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(normReady);
+        // normReady (flag 5) is raised inside NormQuant after the Q rows and
+        // before the KV RMSNorm. Do not set it again here.
 
         quantMatmul.template operator()<AscendC::AIV>(params.quantMatmul);
         if constexpr (kEnableRopeScatter) {
