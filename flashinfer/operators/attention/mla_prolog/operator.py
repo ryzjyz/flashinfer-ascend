@@ -231,7 +231,7 @@ def _numpy():
     if not _NUMPY_CHECKED:
         try:
             import numpy
-        except ImportError:  # pragma: no cover - NumPy ships with every test env.
+        except (ImportError, OSError):  # NumPy is optional; native init may fail.
             numpy = None
         _NUMPY, _NUMPY_CHECKED = numpy, True
     return _NUMPY
@@ -239,16 +239,27 @@ def _numpy():
 
 def _host_float(tensor):
     """One device-to-host download per checked tensor, converted once."""
-    return tensor.detach().cpu().float()
+    return tensor.detach().cpu().float().resolve_neg()
 
 
 def _validate_slots(slots, t, numpy):
     import torch
+    slots = slots.resolve_neg()
     page, row = slots[:, 0], slots[:, 1]
     # The int32 (T, 2) contract keeps the linearized fast path; every other
     # dtype or shape uses the exact full-row unique so invalid inputs retain
     # the baseline rejection type, message and order.
     contract_fast = slots.dtype == torch.int32 and tuple(slots.shape) == (t, 2)
+    if not contract_fast:
+        # Preserve the original Torch rejection behavior for non-contract
+        # dtype/shape inputs instead of routing them through NumPy unique.
+        if bool((page < 0).any()) or bool((page >= CACHE_PAGES).any()):
+            raise ValueError("slot page index is out of range")
+        if bool((row < 0).any()) or bool((row >= CACHE_ROWS).any()):
+            raise ValueError("slot row index is out of range")
+        if torch.unique(slots, dim=0).shape[0] != t:
+            raise ValueError("slot_indices must be unique within one call")
+        return
     if numpy is not None:
         try:
             page_array, row_array = page.numpy(), row.numpy()
@@ -329,21 +340,23 @@ def validate_values(arguments):
             raise ValueError("w_qb_scale must be non-negative")
     elif bool((scale < 0).any()):
         raise ValueError("w_qb_scale must be non-negative")
-    gamma_qa = _host_float(arguments["gamma_qa"])
-    gamma_kv = _host_float(arguments["gamma_kv"])
-    if numpy is not None:
-        for name, value in (
-                ("gamma_qa", gamma_qa.numpy()), ("gamma_kv", gamma_kv.numpy()),
-                ("rope_cos", cos_array), ("rope_sin", sin_array),
-                ("w_qb_scale", scale_array)):
-            if not bool(numpy.isfinite(value).all()):
-                raise ValueError(f"{name} must contain only finite values")
-        return
-    for name, value in (("gamma_qa", gamma_qa), ("gamma_kv", gamma_kv),
-                        ("rope_cos", cos), ("rope_sin", sin),
-                        ("w_qb_scale", scale)):
-        if not bool(torch.isfinite(value).all()):
+    def check_finite(name, value):
+        if numpy is not None:
+            finite = numpy.isfinite(value.numpy()).all()
+        else:
+            finite = torch.isfinite(value).all()
+        if not bool(finite):
             raise ValueError(f"{name} must contain only finite values")
+
+    # Preserve the baseline download/check order so an earlier invalid tensor
+    # cannot be masked by a later conversion failure.
+    gamma_qa = _host_float(arguments["gamma_qa"])
+    check_finite("gamma_qa", gamma_qa)
+    gamma_kv = _host_float(arguments["gamma_kv"])
+    check_finite("gamma_kv", gamma_kv)
+    check_finite("rope_cos", cos)
+    check_finite("rope_sin", sin)
+    check_finite("w_qb_scale", scale)
 
 
 def _arguments(x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
