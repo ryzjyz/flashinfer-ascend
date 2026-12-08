@@ -111,7 +111,7 @@ constexpr bool kEnableRopeScatter = true;
 constexpr bool kE1Pipeline = true;
 constexpr Arch::FlagID kE1ChunkQaFlag = 6;
 constexpr Arch::FlagID kE1ChunkKvFlag = 7;
-constexpr uint32_t kE1ChunkMTiles = 3U;
+constexpr uint32_t kE1ChunkMTiles = 4U;
 
 // narrowM is the host's 64-row M-tile tier (split=1, T in (128, 192]). AIC
 // chunks the Q stream by kE1ChunkMTiles * mTile while S1 always consumes
@@ -216,7 +216,7 @@ using Bf16B = Gemm::GemmType<bfloat16_t, layout::ColumnMajor>;
 using Bf16C = Gemm::GemmType<float, layout::RowMajor>;
 using Bf16BlockMmad = Gemm::Block::BlockMmad<
     Bf16MatmulDispatch, Bf16L1Tile, Bf16L0Tile, Bf16A, Bf16B, Bf16C>;
-using Bf16Scheduler = Gemm::Block::GemmIdentityBlockSwizzle<3, 0>;
+using Bf16Scheduler = Gemm::Block::GemmIdentityBlockSwizzle<4, 0>;
 // Narrow-M rebalance granularity for the T in (kSplitProjectionMaxT,
 // kNarrowProjectionMaxT] tier: the single BM=128 BlockMmad instance above is
 // reused; only the scheduler grid granularity changes (MakeCoord(64, 256)).
@@ -355,8 +355,9 @@ struct DualProjectionKernel {
         gmKv.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(params.kv));
 
         // E1b/F21 single-stream M-chunk pipeline: only the Q stream is chunk
-        // gated. qa chunk g = the 3 M-tiles [3g, 3g+3) x all qa N tiles (the Zn
-        // swizzle already enumerates the tiles chunk-major for chunk width 3).
+        // gated. qa chunk g = the kE1ChunkMTiles M-tiles [4g, 4g+4) x all
+        // qa N tiles (the Zn swizzle already enumerates tiles chunk-major for
+        // the matching width).
         // Each core announces every qa chunk exactly once, after its own tiles
         // of that chunk are done, empty chunks included. The KV stream is a
         // single group: every core runs all of its qa tiles before its kv
