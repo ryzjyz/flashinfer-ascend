@@ -19,8 +19,10 @@ target:
 ``q_head_num`` is the local Q head count in ``[1,64]`` (default ``64``); TP
 sharding is the caller's responsibility and the operator never communicates
 across cards. ``qr`` is not sharded. ``rms_norm_eps`` parameterizes both
-RMSNorm branches (default ``1e-6``; DS4.1 callers may pass ``1e-20``). This
-eager entry is not graph capturable.
+RMSNorm branches (default ``1e-6``; DS4.1 callers may pass ``1e-20``).
+Eager validation uses the host and is not directly graph capturable. After
+performing eager validation, callers may use ``validate=False`` to select the
+explicit graph capture/replay path with no synchronous D2H copies.
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ def mla_prolog(
     rms_norm_eps: float = 1e-6,
     q_head_num: int = 64,
     update_kv_cache: bool = True,
+    validate: bool = True,
     backend: Union[str, Backend, None] = None,
     kernel_id: Optional[str] = None,
 ):
@@ -103,6 +106,8 @@ def mla_prolog(
     # Reject truthy non-bools (1, "false", ...) before attribute coercion.
     if type(update_kv_cache) is not bool:
         raise ValueError("update_kv_cache must be a bool")
+    if type(validate) is not bool:
+        raise ValueError("validate must be a bool")
     ensure_registered()
     options = dict(
         backend=backend.value if isinstance(backend, Backend) else backend,
@@ -111,7 +116,7 @@ def mla_prolog(
         q_head_num=q_head_num,
         update_kv_cache=update_kv_cache,
     )
-    if out is None and qr_out is None and kv_out is None:
+    if validate and out is None and qr_out is None and kv_out is None:
         result = torch.ops.flashinfer.mla_prolog(
             x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
             rope_cos, rope_sin, slot_indices, kv_cache, **options,
@@ -140,6 +145,18 @@ def mla_prolog(
         # static; the kernel leaves it unwritten.
         kv_out = torch.empty(
             (t, 512), dtype=torch.bfloat16, device=x.device)
+    if not validate:
+        # Explicit graph path: the caller has already performed eager value
+        # validation. Avoid any synchronous device-to-host copies in capture.
+        from ..operators.attention.mla_prolog.operator import _impl
+        outputs = _impl(
+            x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
+            rope_cos, rope_sin, slot_indices, kv_cache,
+            out=out, qr_out=qr_out, kv_out=kv_out,
+            rms_norm_eps=rms_norm_eps, q_head_num=q_head_num,
+            update_kv_cache=update_kv_cache, backend=backend,
+            kernel_id=kernel_id, validate=False)
+        return _public_result(outputs, update_kv_cache)
     torch.ops.flashinfer.mla_prolog_out(
         x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
         rope_cos, rope_sin, slot_indices, kv_cache, out, qr_out, kv_out,

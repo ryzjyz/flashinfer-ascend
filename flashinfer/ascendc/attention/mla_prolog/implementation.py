@@ -27,7 +27,7 @@ from flashinfer.operators.attention.mla_prolog.operator import (
     UPDATE_KV_CACHE_DEFAULT,
 )
 from flashinfer.operators.author_api import Support
-from flashinfer.runtime import CapabilityCase, FeatureConstraint, ShapeRange
+from flashinfer.runtime import CapabilityCase, FeatureConstraint, GraphCapability, ShapeRange
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import (
     BuildDependency,
@@ -179,6 +179,7 @@ IMPLEMENTATION = AscendCImplementation(
     # MakeWorkspaceLayout (about 99 MiB); the exact size is host-computed.
     workspace_bound=128 * 1024 * 1024,
     allow_jit_fallback=False,
+    graph_capability=GraphCapability.CAPTURE_SAFE,
 )
 
 IMPLEMENTATIONS = (IMPLEMENTATION,)

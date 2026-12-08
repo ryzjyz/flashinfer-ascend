@@ -399,7 +399,7 @@ def _impl(x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
           kv_out=None, *, rms_norm_eps=RMS_NORM_EPS_DEFAULT,
           q_head_num=DEFAULT_HEAD_NUM,
           update_kv_cache=UPDATE_KV_CACHE_DEFAULT,
-          backend=None, kernel_id=None):
+          backend=None, kernel_id=None, validate=True):
     """Eager dispatch shared by the functional and out torch declarations.
 
     Always returns the full ``(q_output, qr, kv)`` triple because the Torch
@@ -416,7 +416,8 @@ def _impl(x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
         x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
         rope_cos, rope_sin, slot_indices, kv_cache, rms_norm_eps, q_head_num,
         update_kv_cache)
-    validate_values(arguments)
+    if validate:
+        validate_values(arguments)
     invocation = infer(arguments, None)
     if out is None:
         out = allocate_output(invocation.outputs[0])
@@ -565,6 +566,7 @@ OPERATOR = OperatorDefinition(
         "quantization are frozen. T is in [1,4096] and each call is one "
         "launch. kv is a declared output in both modes but the fused path "
         "performs no kv GM store. The public torch declaration lists kv_cache "
-        "as a mutated argument. Graph capture is not declared."
+        "as a mutated argument. After eager validation, use validate=False "
+        "for graph capture/replay."
     ),
 )
