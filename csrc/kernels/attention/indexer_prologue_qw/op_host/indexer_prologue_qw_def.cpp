@@ -10,12 +10,7 @@
 
 /*!
  * \file indexer_prologue_qw_def.cpp
- * \brief Dense host declaration for the W8A8 QW package.
- *
- * Both packages build this directory and differ only in the package-level
- * dense BF16 weight; the host declaration selects the physical weight
- * contract. The device implementation and source identity are shared; the op
- * type, vendor and ACLNN host entry are derived from FI_PACKAGE_OP_TYPE.
+ * \brief Host declaration for caller-prequantized INT8 NZ QW weights.
  */
 
 #include "fi_host_checks.h"
@@ -40,10 +35,14 @@ public:
         this->Input("weight_q")
             .ParamType(REQUIRED)
             .DataTypeList({ge::DT_INT8})
-            .FormatList({ge::FORMAT_ND})
+            .FormatList({ge::FORMAT_FRACTAL_NZ})
             .IgnoreContiguous();
-        this->Input("w_qb").ParamType(REQUIRED).DataTypeList({ge::DT_BF16}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
-        this->Input("weight_scale")
+        this->Input("wq_b_nz")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_INT8})
+            .FormatList({ge::FORMAT_FRACTAL_NZ})
+            .IgnoreContiguous();
+        this->Input("wq_b_scale")
             .ParamType(REQUIRED)
             .DataTypeList({ge::DT_FLOAT})
             .FormatList({ge::FORMAT_ND})
@@ -68,8 +67,8 @@ public:
             .FormatList({ge::FORMAT_ND})
             .IgnoreContiguous();
         this->Output("q").ParamType(REQUIRED).DataTypeList({ge::DT_INT8}).FormatList({ge::FORMAT_ND});
-        this->Output("q_scale").ParamType(REQUIRED).DataTypeList({ge::DT_FLOAT16}).FormatList({ge::FORMAT_ND});
-        this->Output("w").ParamType(REQUIRED).DataTypeList({ge::DT_FLOAT16}).FormatList({ge::FORMAT_ND});
+        this->Output("q_descale").ParamType(REQUIRED).DataTypeList({ge::DT_FLOAT16}).FormatList({ge::FORMAT_ND});
+        this->Output("weights").ParamType(REQUIRED).DataTypeList({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
         this->Attr("w_scale").AttrType(REQUIRED).Float(1.0F);
 
         SetInferShape(InferShape4IndexerPrologueQWFullFusion).SetInferDataType(InferDtype4IndexerPrologueQWCommon);

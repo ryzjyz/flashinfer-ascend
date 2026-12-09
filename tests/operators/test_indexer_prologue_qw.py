@@ -1,4 +1,4 @@
-"""Targeted WAR and queue-wrap regressions for dense IndexerPrologueQW."""
+"""Targeted WAR, NZ-layout and graph regressions for prequantized QW."""
 
 import pytest
 
@@ -10,7 +10,8 @@ pytestmark = [pytest.mark.real_compile,
 
 
 @pytest.mark.parametrize("tokens", [65, 128])
-def test_repeated_mixed_amax_and_queue_wrap(npu_runtime, tokens):
+@pytest.mark.parametrize("x_dtype", ["bfloat16", "float16"])
+def test_repeated_mixed_amax_and_queue_wrap(npu_runtime, tokens, x_dtype):
     """Repeated AIV rows with different amax must survive QW scale/q reuse.
 
     Each row is compared with an isolated T=1 launch of the same row; this
@@ -22,23 +23,27 @@ def test_repeated_mixed_amax_and_queue_wrap(npu_runtime, tokens):
 
     torch, torch_npu = npu_runtime
     generator = torch.Generator(device="cpu").manual_seed(20261120 + tokens)
-    row_scale = (2.0 ** torch.linspace(-4.0, 4.0, tokens, dtype=torch.float32))
-    weight_scale = (2.0 ** torch.linspace(-3.0, 3.0, 4096, dtype=torch.float32))
-    x = torch.randn(tokens, 5120, generator=generator).to(torch.bfloat16)
+    row_scale = 2.0 ** torch.linspace(-4.0, 4.0, tokens, dtype=torch.float32)
+    channel_scale = 2.0 ** torch.linspace(-3.0, 3.0, 4096, dtype=torch.float32)
+    x = torch.randn(tokens, 5120, generator=generator).to(getattr(torch, x_dtype))
     qr = (torch.randn(tokens, 1280, generator=generator) * row_scale[:, None]).to(torch.bfloat16)
-    w_qb = (torch.randn(4096, 1280, generator=generator) * weight_scale[:, None]
-           / math.sqrt(1280)).to(torch.bfloat16)
+    source_weight = (torch.randn(4096, 1280, generator=generator) * channel_scale[:, None]
+                     / math.sqrt(1280)).to(torch.bfloat16)
     w_w = (torch.randn(32, 5120, generator=generator) / math.sqrt(5120)).to(torch.bfloat16)
     sin, cos = torch.randn(tokens, 64, generator=generator), torch.randn(tokens, 64, generator=generator)
-    args = (x.npu(), qr.npu(), w_qb.npu(), w_w.npu(), sin.npu(), cos.npu())
+    # Test-side caller preparation; the public API intentionally has no helper.
+    weight_q, wq_b_scale = torch_npu.npu_dynamic_quant(source_weight.npu(), dst_type=torch.int8)
+    wq_b_nz = torch_npu.npu_format_cast(weight_q.t().contiguous(), 29)
+    w_w_device = w_w.npu()
+    args = (x.npu(), qr.npu(), wq_b_nz, wq_b_scale, w_w_device, sin.npu(), cos.npu())
     reference_rows = (0, 31, tokens - 1)
     references = {}
     for row in reference_rows:
         with torch.no_grad():
             references[row] = tuple(
                 tensor.cpu().clone() for tensor in flashinfer.indexer_prologue_qw(
-                    x[row:row + 1].npu(), qr[row:row + 1].npu(), w_qb.npu(), w_w.npu(),
-                    sin[row:row + 1].npu(), cos[row:row + 1].npu()))
+                    x[row:row + 1].npu(), qr[row:row + 1].npu(), wq_b_nz, wq_b_scale,
+                    w_w_device, sin[row:row + 1].npu(), cos[row:row + 1].npu()))
     first = None
     for repeat in range(4):
         stream = torch_npu.npu.Stream() if repeat == 2 else None
@@ -47,6 +52,7 @@ def test_repeated_mixed_amax_and_queue_wrap(npu_runtime, tokens):
             actual = flashinfer.indexer_prologue_qw(*args)
         if stream is not None:
             stream.synchronize()
+        assert actual[2].dtype == torch.float32
         for row in reference_rows:
             for output, reference in zip(actual, references[row]):
                 torch.testing.assert_close(output.cpu()[row].double(), reference[0].double(),
@@ -72,11 +78,51 @@ def _run_cold_process(code, environment, *, timeout=300):
     return result
 
 
-def test_graph_capture_replay(npu_runtime):
+def test_wrong_nz_direction_is_rejected_in_a_cold_process(tmp_path):
+    """Isolate the expected native failure from later CANN operator tests."""
+    from flashinfer.operators.pytest_support import prepare_release
+    from flashinfer.runtime import current_hardware
+
+    kernel_id = ("ascendc/attention/indexer_prologue_qw/"
+                 "prequantized/native/op_package/" + current_hardware().soc_model)
+    release = prepare_release(
+        "attention.indexer_prologue_qw", tmp_path, kernel_id=kernel_id)
+    code = r'''
+import torch
+import torch_npu
+import flashinfer
+from flashinfer.operators.attention.indexer_prologue_qw import cases
+
+torch.npu.set_device(int(__import__('os').environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
+torch.npu.config.allow_internal_format = True
+args, options, _ = cases.sample(torch, torch_npu, tokens=3)
+source = torch.randn(4096, 1280).to(torch.bfloat16).npu()
+weight_q, weight_scale = torch_npu.npu_dynamic_quant(source, dst_type=torch.int8)
+wrong = torch.as_strided(torch_npu.npu_format_cast(weight_q, 29),
+                         (1280, 4096), (4096, 1), 0)
+assert torch_npu.get_npu_format(wrong) == 29 and wrong.is_contiguous()
+args = list(args)
+args[2] = wrong
+try:
+    flashinfer.indexer_prologue_qw(*args, **options)
+except (ValueError, RuntimeError) as error:
+    print(str(error))
+    print("REJECTED")
+else:
+    raise SystemExit("wrong NZ direction was accepted")
+'''
+    result = _run_cold_process(code, dict(
+        release, FLASHINFER_NPU_JIT_DISABLE="1", ASCEND_LAUNCH_BLOCKING="1"))
+    assert "REJECTED" in result.stdout
+    assert "INT8 FRACTAL_NZ storage shape does not match" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("x_dtype", ["bfloat16", "float16"])
+def test_graph_capture_replay(npu_runtime, x_dtype):
     torch, torch_npu = npu_runtime
     from flashinfer.operators.attention.indexer_prologue_qw import cases
 
-    args, options, _ = cases.sample(torch, torch_npu, tokens=4)
+    args, options, _ = cases.sample(torch, torch_npu, tokens=4, x_dtype=x_dtype)
     eager = tuple(tensor.cpu().clone() for tensor in flashinfer.indexer_prologue_qw(
         *args, **options))
     graph = torch.npu.NPUGraph()

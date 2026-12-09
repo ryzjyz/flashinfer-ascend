@@ -1,9 +1,8 @@
-"""Independent CPU oracle and samples for the dense IndexerPrologueQW contract.
+"""Independent CPU oracle and samples for caller-prequantized QW.
 
-This module deliberately imports no torch_npu and performs no device execution.
-Weights are synthesized deterministically; the oracle expresses the production
-W8A8 path in CPU Torch (per-row DynamicQuant, integer accumulation, dequant,
-adjacent-pair RoPE and the FP16 scale round trip).
+This module deliberately imports no torch_npu at module scope and performs no
+device execution in the oracle. The public sample consumes an already-quantized
+INT8 NZ weight; only activation quantization is part of the launch semantics.
 """
 
 import math
@@ -49,23 +48,23 @@ def _quantize_query(torch, q):
 
 
 def _w_projection(torch, x, w_w, softmax_scale):
+    # Match the runner's explicit FP16 -> BF16 input cast and BF16 W Matmul.
     projected = torch.matmul(x.to(torch.bfloat16), w_w.t().to(torch.bfloat16))
-    return (projected.float() * (softmax_scale * N_HEADS ** -0.5)).to(torch.float16)
+    return projected.float() * (softmax_scale * N_HEADS ** -0.5)
 
 
-def golden(torch, x, qr, w_qb, w_w, rope_sin, rope_cos,
+def golden(torch, x, qr, wq_b, wq_b_scale, w_w, rope_sin, rope_cos,
            softmax_scale=DEFAULT_SOFTMAX_SCALE):
-    """CPU-only production-order reference for the dense public entry."""
+    """CPU reference over logical INT8 ND ``wq_b[1280,4096]`` and FP32 scale."""
     tokens = qr.shape[0]
-    weight_q, weight_scale = _dynamic_quant(torch, w_qb)
     activation_q, activation_scale = _dynamic_quant(torch, qr)
-    accumulated = torch.matmul(activation_q.int(), weight_q.int().t())
-    dequant = (accumulated.float() * (activation_scale[:, None] * weight_scale[None, :]))
+    accumulated = torch.matmul(activation_q.int(), wq_b.int())
+    dequant = accumulated.float() * (activation_scale[:, None] * wq_b_scale[None, :])
     projected = dequant.to(torch.bfloat16).view(tokens, N_HEADS, HEAD_DIM)
     roped = _rope_tail(torch, projected, rope_sin, rope_cos)
-    q8, q_scale = _quantize_query(torch, roped)
-    w = _w_projection(torch, x, w_w, softmax_scale)
-    return q8, q_scale, w
+    q8, q_descale = _quantize_query(torch, roped)
+    weights = _w_projection(torch, x, w_w, softmax_scale)
+    return q8, q_descale, weights
 
 
 def _rope_tables(torch, tokens, generator):
@@ -91,28 +90,39 @@ def _unit_amax(torch, tensor):
 
 
 def sample(torch, torch_npu, *, tokens=48, seed=20261119,
-           softmax_scale=DEFAULT_SOFTMAX_SCALE):
+           softmax_scale=DEFAULT_SOFTMAX_SCALE, x_dtype="bfloat16"):
+    if x_dtype not in ("bfloat16", "float16"):
+        raise ValueError("x_dtype must be bfloat16 or float16")
     generator = torch.Generator(device="cpu").manual_seed(seed + tokens)
-    x = torch.randn(tokens, DIM_X, generator=generator).to(torch.bfloat16)
+    x = torch.randn(tokens, DIM_X, generator=generator).to(getattr(torch, x_dtype))
     qr = _unit_amax(torch, torch.randn(tokens, DIM_QR, generator=generator).to(torch.bfloat16))
-    w_qb = _unit_amax(torch, (torch.randn(DIM_Q, DIM_QR, generator=generator)
-                             / math.sqrt(DIM_QR)).to(torch.bfloat16))
+    source_weight = _unit_amax(
+        torch, (torch.randn(DIM_Q, DIM_QR, generator=generator) / math.sqrt(DIM_QR)).to(torch.bfloat16))
     w_w = (torch.randn(N_HEADS, DIM_X, generator=generator) / math.sqrt(DIM_X)).to(torch.bfloat16)
     rope_sin, rope_cos = _rope_tables(torch, tokens, generator)
-    expected = golden(torch, x, qr, w_qb, w_w, rope_sin, rope_cos, softmax_scale)
-    args = (x.npu(), qr.npu(), w_qb.npu(), w_w.npu(), rope_sin.npu(), rope_cos.npu())
+
+    # Test-side caller preparation, not a public FlashInfer helper. The golden
+    # consumes the same logical INT8 values before their physical NZ conversion.
+    weight_q, wq_b_scale = _dynamic_quant(torch, source_weight)
+    logical_weight = weight_q.t().contiguous()
+    expected = golden(torch, x, qr, logical_weight, wq_b_scale, w_w, rope_sin, rope_cos,
+                      softmax_scale)
+    wq_b_nz = torch_npu.npu_format_cast(logical_weight.npu(), 29)
+    args = (x.npu(), qr.npu(), wq_b_nz, wq_b_scale.npu(), w_w.npu(),
+            rope_sin.npu(), rope_cos.npu())
     return args, dict(softmax_scale=softmax_scale), expected
 
 
-DENSE_CASE_PARAMETERS = tuple(
-    dict(tokens=tokens, seed=20261119)
+PREQUANTIZED_CASE_PARAMETERS = tuple(
+    dict(tokens=tokens, seed=20261119, x_dtype=x_dtype)
+    for x_dtype in ("bfloat16", "float16")
     for tokens in (1, 3, 48, 49, 72, 96, 128, 129)
 )
-CASE_PARAMETERS = DENSE_CASE_PARAMETERS
+CASE_PARAMETERS = PREQUANTIZED_CASE_PARAMETERS
 
 
 def parameters_for(kernel_id):
-    return DENSE_CASE_PARAMETERS
+    return PREQUANTIZED_CASE_PARAMETERS
 
 
 TOLERANCES = ((1.0, 0.0), (9e-2, 2 ** -10), (9e-2, 2 ** -10))

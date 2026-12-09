@@ -45,7 +45,7 @@ graphStatus InferDtype4IndexerPrologueQWCommon(gert::InferDataTypeContext* conte
 {
     context->SetOutputDataType(0, ge::DT_INT8);
     context->SetOutputDataType(1, ge::DT_FLOAT16);
-    context->SetOutputDataType(2, ge::DT_FLOAT16);
+    context->SetOutputDataType(2, ge::DT_FLOAT);
     return ge::GRAPH_SUCCESS;
 }
 } // namespace

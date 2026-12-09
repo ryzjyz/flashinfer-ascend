@@ -19,7 +19,7 @@
  * Outputs:
  *   q8[T,32,128] INT8  per-(token,head) dynamically quantized q
  *   qs[T,32]     FP16  per-(token,head) scale = absmax/127
- *   w16[T,32]    FP16  wb * (softmax_scale * n_heads**-0.5)
+ *   weights[T,32]  FP32  wb * (softmax_scale * n_heads**-0.5)
  *
  * Token-tile design (see design/tile_level): all heavy math batched across
  * the whole 32x128 token with 2D byte-offset Gather tables (A2 has no
@@ -50,7 +50,7 @@
  *   - quant chain: Div + block Round (nearest-even, matching nearbyint) +
  *     Mins/Maxs clamp + fp32->fp16 CAST_NONE + fp16->int8 CAST_NONE.
  *     No direct fp32->int8 cast (unsupported).
- *   - W: exact bf16 -> fp32 cast, fp32 scalar mul, fp32->fp16 CAST_NONE.
+ *   - W: exact bf16 -> fp32 cast, fp32 scalar mul, direct FP32 publication.
  *   - no RMSNorm in this operator -> no vector-Rsqrt hazard.
  *
  * scalar-review exemptions (scalar-to-vector.md):
@@ -116,7 +116,7 @@ struct PostBuffer {
 class QWPost {
 public:
     __aicore__ inline void Init(GM_ADDR qb, GM_ADDR wb, GM_ADDR ropeSin, GM_ADDR ropeCos, GM_ADDR q8, GM_ADDR qs,
-                                GM_ADDR w16, TQue<TPosition::VECIN, 2>* vecIn, TQue<TPosition::VECOUT, 1>* vecOut,
+                                GM_ADDR weights, TQue<TPosition::VECIN, 2>* vecIn, TQue<TPosition::VECOUT, 1>* vecOut,
                                 TQue<TPosition::VECIN, 1>* scaleIn, TQue<TPosition::VECIN, 2>* perTokenScaleIn,
                                 TQue<TPosition::VECOUT, 1>* qsOut, TQue<TPosition::VECOUT, 2>* wOut,
                                 TBuf<TPosition::VECCALC>* tmp, int32_t totalTokensIn, int32_t firstRowIn,
@@ -142,7 +142,7 @@ public:
         cosGm.SetGlobalBuffer((__gm__ float*)ropeCos, n * ROPE_DIM);
         q8Gm.SetGlobalBuffer((__gm__ int8_t*)q8, n * TOKEN_ELEMS);
         qsGm.SetGlobalBuffer((__gm__ half*)qs, n * N_HEADS);
-        wGm.SetGlobalBuffer((__gm__ half*)w16, n * N_HEADS);
+        wGm.SetGlobalBuffer((__gm__ float*)weights, n * N_HEADS);
 
         // Alias the now-dead projection scratch: about 113KB, with later
         // q16/q16g/scale/broadcast/work views sharing expired lifetimes.
@@ -458,12 +458,11 @@ private:
         Cast(qsLocal, scale(), RoundMode::CAST_NONE, N_HEADS);
         outQueQs.EnQue(qsLocal);
 
-        LocalTensor<half> wLocal = outQueW.AllocTensor<half>();
+        LocalTensor<float> wLocal = outQueW.AllocTensor<float>();
         Cast(w32(), wbLocal, RoundMode::CAST_NONE, N_HEADS);
         PipeBarrier<PIPE_V>();
-        Muls(w32(), w32(), wScale, N_HEADS);
+        Muls(wLocal, w32(), wScale, N_HEADS);
         PipeBarrier<PIPE_V>();
-        Cast(wLocal, w32(), RoundMode::CAST_NONE, N_HEADS);
         outQueW.EnQue(wLocal);
 
         inQueQb.FreeTensor(tokBuf);
@@ -474,7 +473,7 @@ private:
         const int64_t t = static_cast<int64_t>(tok);
         LocalTensor<int8_t> q8Local = outQueQ8.DeQue<int8_t>();
         LocalTensor<half> qsLocal = outQueQs.DeQue<half>();
-        LocalTensor<half> wLocal = outQueW.DeQue<half>();
+        LocalTensor<float> wLocal = outQueW.DeQue<float>();
         DataCopyExtParams cpQ8{1, static_cast<uint32_t>(TOKEN_ELEMS * sizeof(int8_t)), 0, 0, 0};
         DataCopyPad(q8Gm[t * TOKEN_ELEMS], q8Local, cpQ8);
         const int32_t auxEvent = GetTPipePtr()->FetchEventID(HardEvent::V_MTE3);
@@ -482,7 +481,8 @@ private:
         WaitFlag<HardEvent::V_MTE3>(auxEvent);
         DataCopyExtParams cpS{1, static_cast<uint32_t>(N_HEADS * sizeof(half)), 0, 0, 0};
         DataCopyPad(qsGm[t * N_HEADS], qsLocal, cpS);
-        DataCopyPad(wGm[t * N_HEADS], wLocal, cpS);
+        DataCopyExtParams cpW{1, static_cast<uint32_t>(N_HEADS * sizeof(float)), 0, 0, 0};
+        DataCopyPad(wGm[t * N_HEADS], wLocal, cpW);
         PipeBarrier<PIPE_MTE3>();
         const int32_t wDoneEvent = GetTPipePtr()->FetchEventID(HardEvent::MTE3_V);
         SetFlag<HardEvent::MTE3_V>(wDoneEvent);
@@ -522,7 +522,7 @@ private:
     GlobalTensor<float> cosGm;
     GlobalTensor<int8_t> q8Gm;
     GlobalTensor<half> qsGm;
-    GlobalTensor<half> wGm;
+    GlobalTensor<float> wGm;
 
     int32_t totalTokens = 0;
     int32_t firstRow = 0;

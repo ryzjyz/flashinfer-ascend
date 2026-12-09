@@ -1,4 +1,4 @@
-# Author-owned compile policy for the dense QW kernel.
+# Author-owned compile policy for the caller-prequantized QW kernel.
 function(flashinfer_configure_host target)
   target_compile_options(${target} PRIVATE -Wno-deprecated-declarations)
 endfunction()
