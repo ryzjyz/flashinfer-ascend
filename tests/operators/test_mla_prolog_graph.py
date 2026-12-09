@@ -35,7 +35,8 @@ def test_graph_capability_is_declared_from_replay_evidence():
     assert descriptor.graph_capability == GraphCapability.CAPTURE_SAFE
 
 
-@pytest.mark.parametrize("t,heads", [(36, 64), (96, 64), (128, 64), (193, 64),
+@pytest.mark.parametrize("t,heads", [(36, 64), (96, 64), (128, 64), (129, 64),
+                                    (192, 64), (193, 64), (384, 64), (385, 64),
                                     (512, 64), (2048, 64), (96, 32), (96, 1)])
 @pytest.mark.parametrize("update", [False, True])
 def test_capture_and_twenty_replays_match_eager(t, heads, update):
@@ -58,6 +59,49 @@ def test_capture_and_twenty_replays_match_eager(t, heads, update):
     with torch.npu.graph(graph):
         mla_prolog(*args, out=out, qr_out=qr, kv_out=kv,
                    validate=False, **options)
+    out.zero_()
+    qr.zero_()
+    if not update:
+        kv.zero_()
+    for _ in range(20):
+        graph.replay()
+    torch.npu.synchronize()
+
+    assert_bitwise(out, expected_q)
+    assert_bitwise(qr, expected_qr)
+    if not update:
+        assert_bitwise(kv, expected_kv)
+    assert_bitwise(cache[slots[:, 0].long(), slots[:, 1].long()], expected_cache)
+    assert_bitwise(cache[cases.SENTINEL_PAGE, cases.SENTINEL_ROW], expected_sentinel)
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_capture_replay_after_inplace_x_update(update):
+    args, options, _ = cases.sample(
+        torch, torch_npu, t=129, q_head_num=64, update_kv_cache=update)
+    out = torch.empty((129, 64, 512), dtype=torch.bfloat16, device="npu")
+    qr = torch.empty((129, 1280), dtype=torch.bfloat16, device="npu")
+    kv = torch.empty((129, 512), dtype=torch.bfloat16, device="npu")
+    cache = args[-1]
+    slots = args[-2]
+    for _ in range(3):
+        mla_prolog(*args, out=out, qr_out=qr, kv_out=kv,
+                   validate=True, **options)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        mla_prolog(*args, out=out, qr_out=qr, kv_out=kv,
+                   validate=False, **options)
+
+    # Keep every captured address unchanged while changing the input values.
+    # Eager produces the new golden; replay must match it without host replanning.
+    args[0].mul_(1.25)
+    for _ in range(3):
+        mla_prolog(*args, out=out, qr_out=qr, kv_out=kv,
+                   validate=True, **options)
+    torch.npu.synchronize()
+    expected_q, expected_qr, expected_kv = out.clone(), qr.clone(), kv.clone()
+    expected_cache = cache[slots[:, 0].long(), slots[:, 1].long()].clone()
+    expected_sentinel = cache[cases.SENTINEL_PAGE, cases.SENTINEL_ROW].clone()
     out.zero_()
     qr.zero_()
     if not update:
