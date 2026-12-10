@@ -203,6 +203,20 @@ Ascend950 上可以在同一张 ACLGraph 中先调用 `quant_flash_attn_metadata
 
 调用方负责维持图所引用张量的生命周期、地址、形状、数据类型和布局，并固定 batch 大小与捕获时的标量参数（含 `quant_schema`）。QFA 使用预分配的 `out`。 [ACLGraph 调用条件](../npu_graph_extensions.md)
 
+## arch22 LightningIndexer
+
+公共入口为 `flashinfer.lightning_indexer`，由 gitcode `cann/ops-transformer` `experimental/attention/lightning_indexer`（!12993）迁移：头加权 ReLU(QK) 归约分数按 `kv_block_len` 聚合成块分数后 TopK，返回 `(sparse_indices, sparse_values)`。
+
+- query 为 TND `[Tq,H,128]`（当前唯一已验证 query 布局）；key 为 TND `[Tkv,1,128]` 或 PA_BSND `[pages,block,1,128]`（block 为 16 的倍数且 ≤4096）；FP16/BF16，KV head=1。
+- 长度张量为 INT64 **累积前缀和 `[B+1]`**；分页 key 需要 INT32 `block_table [B,max_blocks]`。
+- `sparse_count` 为 `[1,4096]` 且 128 的倍数；`kv_block_len` 取 1/2/4/8/16；sink `init_num` ≤16、局部窗 `local_num` ≤2048，均须被 `kv_block_len` 整除；`sparse_mode` 默认 3（下三角因果）。
+- `sparse_values` 仅在 `return_value=True` 时写入实际分值，否则保持全零；`sparse_indices` INT32，无效位 -1；公共接口名与默认值与迁移源 torch schema 一致（原生属性名 `block_len` 对应公共 `kv_block_len`）。
+- BSND 布局不声明：迁移源 tiling 按 `[B]` 逐序列校验而 kernel 按 `[B+1]` 累积差分读取，二者矛盾，不存在可正确执行的 BSND 调用。
+- AOT-only、NOT_CAPTURABLE；与 torch_npu 官方 `npu_lightning_indexer` 是不同接口（`actual_seq_lengths_*`/`return_values` 命名，无块聚合与 sink/局部窗），不共用参数约定。
+
+910B 包在 910 系硬件完成真机数值验证：indices 逐 token 精确匹配 CPU golden、values 按位一致；A3 交叉编译通过，真机数值未验证。数值参考与用例见 `flashinfer/operators/attention/lightning_indexer/cases.py` 与
+[tests/operators/test_lightning_indexer.py](../../tests/operators/test_lightning_indexer.py)。
+
 ## 支持与缺口
 
 普通 CANN Attention 的登记范围主要是 Ascend950，个别兼容入口另有 Ascend910B/Ascend910C 声明；按 [逐项矩阵](../backends/overview.md) 核对，不按设备目录名外推。
