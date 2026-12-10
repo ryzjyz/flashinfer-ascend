@@ -28,7 +28,7 @@ from flashinfer.operators.attention.mla_prolog.operator import (
     RMS_NORM_EPS_MINIMUM,
 )
 from flashinfer.operators.author_api import Support
-from flashinfer.runtime import CapabilityCase, FeatureConstraint, ShapeRange
+from flashinfer.runtime import CapabilityCase, FeatureConstraint, GraphCapability, ShapeRange
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import (
     BuildDependency,
@@ -185,6 +185,7 @@ IMPLEMENTATION = AscendCImplementation(
     # 1.42 GiB at 65536); the exact size is host-computed per call.
     workspace_bound=1536 * 1024 * 1024,
     allow_jit_fallback=False,
+    graph_capability=GraphCapability.CAPTURE_SAFE,
 )
 
 IMPLEMENTATIONS = (IMPLEMENTATION,)

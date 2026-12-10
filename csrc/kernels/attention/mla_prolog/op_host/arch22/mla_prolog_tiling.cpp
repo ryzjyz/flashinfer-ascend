@@ -23,6 +23,7 @@
 #include "fi_host_checks.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "mla_prolog_tiling_data.h"
+#include "mla_prolog_projection_schedule.h"
 
 namespace optiling {
 namespace {
@@ -41,11 +42,6 @@ constexpr uint32_t kQbEvery = 80;
 constexpr uint32_t kQbBlock = 16;
 constexpr uint32_t kQbInner = 32;
 constexpr uint32_t kMaxProjectionSplits = 3;
-constexpr uint32_t kProjectionSplitsSmall = 3;
-constexpr uint32_t kSplitProjectionMaxT = 128;
-constexpr uint32_t kProjectionSplitsMid = 2;
-constexpr uint32_t kSplitProjectionMidMaxT = 128;
-constexpr uint32_t kNarrowProjectionMaxT = 192;
 constexpr uint32_t kWorkspaceStages = 2;
 constexpr uint32_t kMaxT = 65536;
 // cache_index carries (page, row) as int32; the kernel reads them as int32 too.
@@ -223,15 +219,14 @@ ge::graphStatus MlaPrologTiling(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
 
-    uint32_t projectionSplits = 1;
-    uint32_t narrowM = 0;
-    if (t <= kSplitProjectionMaxT) {
-        projectionSplits = kProjectionSplitsSmall;
-    } else if (t <= kNarrowProjectionMaxT) {
-        narrowM = 1;
-    } else if (t <= kSplitProjectionMidMaxT) {
-        projectionSplits = kProjectionSplitsMid;
-    }
+    // Audit all M/split candidates with the arbitrary-AIC lane model. Only
+    // accuracy-cleared overrides may replace the exact PR16 legacy schedule;
+    // unverified core counts therefore remain a no-op rather than enabling a
+    // formula-only choice. Cache keys contain no graph or workspace state.
+    const auto schedule = mla_prolog_schedule::GetCachedProjectionSchedule(
+        static_cast<uint32_t>(t), aicNum);
+    const uint32_t projectionSplits = schedule.projectionSplits;
+    const uint32_t narrowM = schedule.narrowM;
 
     MlaPrologTilingData *data = context->GetTilingData<MlaPrologTilingData>();
     OP_CHECK_NULL_WITH_CONTEXT(context, data);

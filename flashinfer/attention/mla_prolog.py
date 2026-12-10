@@ -19,7 +19,9 @@ there is no identity-scale fallback.
 
 ``q_out`` accepts either the ``q_output`` Tensor or the pair
 ``(q_output, qr)``; ``qr_out`` supplies ``qr`` separately. Supplying both forms
-at once is rejected. This eager entry is not graph capturable.
+at once is rejected. Eager validation is not directly graph capturable. After
+performing eager validation, callers may use ``validate=False`` to select the
+explicit graph capture/replay path with no synchronous D2H copies.
 """
 
 from __future__ import annotations
@@ -56,6 +58,7 @@ def mla_prolog(
     rms_norm_eps: float = 1e-6,
     q_head_num: int = 64,
     w_qb_dscale=None,
+    validate: bool = True,
     backend: Union[str, Backend, None] = None,
     kernel_id: Optional[str] = None,
 ):
@@ -77,6 +80,8 @@ def mla_prolog(
     required; passing ``None`` raises ``ValueError``. Passing ``q_out`` (a
     Tensor, or the pair ``(q_output, qr)``) and/or ``qr_out`` writes the
     supplied tensors (other outputs are allocated) and returns the pair.
+    ``validate=False`` skips host value checks only after the caller has
+    completed eager validation, enabling graph capture/replay.
     The dispatcher rejects unsupported dtypes, shapes, physical layouts, SoC
     and missing AOT artifacts.
     """
@@ -92,6 +97,8 @@ def mla_prolog(
     # coerces the int attribute.
     if type(q_head_num) is not int or not 1 <= q_head_num <= 64:
         raise ValueError("q_head_num must be an integer in [1, 64]")
+    if type(validate) is not bool:
+        raise ValueError("validate must be a bool")
     q_out, qr_out = _output_pair(q_out, qr_out)
     ensure_registered()
     options = dict(
@@ -100,6 +107,16 @@ def mla_prolog(
         rms_norm_eps=rms_norm_eps,
         q_head_num=q_head_num,
     )
+    if not validate:
+        # Explicit graph path: the caller has already performed eager value
+        # validation. Avoid synchronous D2H copies during capture.
+        from ..operators.attention.mla_prolog.operator import _impl
+        return _impl(
+            x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
+            rope_sin, rope_cos, cache_index, kv_cache, w_qb_dscale,
+            out=q_out, qr_out=qr_out, rms_norm_eps=rms_norm_eps,
+            q_head_num=q_head_num, backend=backend, kernel_id=kernel_id,
+            validate=False)
     if q_out is None and qr_out is None:
         return torch.ops.flashinfer.mla_prolog(
             x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,

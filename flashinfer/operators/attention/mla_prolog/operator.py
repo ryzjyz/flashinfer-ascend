@@ -225,45 +225,109 @@ def infer(arguments, layouts):
     )
 
 
-def validate_values(arguments):
-    """Reject cache addresses and encoder values the native kernel cannot use.
+_NUMPY = None
+_NUMPY_CHECKED = False
 
-    Large projection operands are not copied to the host here; the independent
-    CPU cases and the standalone validation cover their finiteness. This hook
-    checks only the small public Tensor values. ``cache_index`` is always read
-    because the fused scatter is the only KV write path.
-    """
+
+def _numpy():
+    """Optional NumPy for host validation; Torch remains the exact fallback."""
+    global _NUMPY, _NUMPY_CHECKED
+    if not _NUMPY_CHECKED:
+        try:
+            import numpy
+        except (ImportError, OSError):
+            numpy = None
+        _NUMPY, _NUMPY_CHECKED = numpy, True
+    return _NUMPY
+
+
+def _host_float(tensor):
+    """Download each checked tensor once and resolve negative views."""
+    return tensor.detach().cpu().float().resolve_neg()
+
+
+def _validate_cache_index(cache_index, t, pages, rows, numpy):
+    import torch
+    cache_index = cache_index.resolve_neg()
+    page, row = cache_index[:, 0], cache_index[:, 1]
+    contract_fast = cache_index.dtype == torch.int32 and tuple(cache_index.shape) == (t, 2)
+    if not contract_fast:
+        if bool((page < 0).any()) or bool((page >= pages).any()):
+            raise ValueError("cache page index is out of range")
+        if bool((row < 0).any()) or bool((row >= rows).any()):
+            raise ValueError("cache row index is out of range")
+        if torch.unique(cache_index, dim=0).shape[0] != t:
+            raise ValueError("cache_index must be unique within one call")
+        return
+    if numpy is not None:
+        try:
+            page_array, row_array = page.numpy(), row.numpy()
+        except TypeError:
+            pass
+        else:
+            if bool((page_array < 0).any()) or bool((page_array >= pages).any()):
+                raise ValueError("cache page index is out of range")
+            if bool((row_array < 0).any()) or bool((row_array >= rows).any()):
+                raise ValueError("cache row index is out of range")
+            linear = page_array.astype(numpy.int64) * rows + row_array
+            if numpy.unique(linear).size != t:
+                raise ValueError("cache_index must be unique within one call")
+            return
+    if bool((page < 0).any()) or bool((page >= pages).any()):
+        raise ValueError("cache page index is out of range")
+    if bool((row < 0).any()) or bool((row >= rows).any()):
+        raise ValueError("cache row index is out of range")
+    linear = page.long() * rows + row.long()
+    ordered = torch.sort(linear).values
+    if ordered.numel() > 1 and bool((ordered[1:] == ordered[:-1]).any()):
+        raise ValueError("cache_index must be unique within one call")
+
+
+def validate_values(arguments):
+    """Reject cache addresses and encoder values the native kernel cannot use."""
     import torch
 
+    numpy = _numpy()
     x = arguments["x"]
     t = int(x.shape[0])
     if t < MIN_T or t > MAX_T:
         raise ValueError(f"T must be in [1, {MAX_T}]")
     cache_shape = arguments["kv_cache"].shape
     pages, rows = int(cache_shape[0]), int(cache_shape[1])
-    cache_index = arguments["cache_index"].detach().cpu()
-    if bool((cache_index[:, 0] < 0).any()) or bool((cache_index[:, 0] >= pages).any()):
-        raise ValueError("cache page index is out of range")
-    if bool((cache_index[:, 1] < 0).any()) or bool((cache_index[:, 1] >= rows).any()):
-        raise ValueError("cache row index is out of range")
-    if torch.unique(cache_index, dim=0).shape[0] != t:
-        raise ValueError("cache_index must be unique within one call")
-    sin = arguments["rope_sin"].detach().cpu().float().reshape(t, ROPE_DIM)
-    cos = arguments["rope_cos"].detach().cpu().float().reshape(t, ROPE_DIM)
-    if not torch.equal(cos[:, 0::2], cos[:, 1::2]):
-        raise ValueError("rope_cos adjacent even/odd values must be equal")
-    if not torch.equal(sin[:, 0::2], sin[:, 1::2]):
-        raise ValueError("rope_sin adjacent even/odd values must be equal")
+    _validate_cache_index(arguments["cache_index"].detach().cpu(), t, pages, rows, numpy)
+    cos = _host_float(arguments["rope_cos"]).reshape(t, ROPE_DIM)
+    sin = _host_float(arguments["rope_sin"]).reshape(t, ROPE_DIM)
+    if numpy is not None:
+        cos_array, sin_array = cos.numpy(), sin.numpy()
+        if not bool((cos_array[:, 0::2] == cos_array[:, 1::2]).all()):
+            raise ValueError("rope_cos adjacent even/odd values must be equal")
+        if not bool((sin_array[:, 0::2] == sin_array[:, 1::2]).all()):
+            raise ValueError("rope_sin adjacent even/odd values must be equal")
+    else:
+        if not torch.equal(cos[:, 0::2], cos[:, 1::2]):
+            raise ValueError("rope_cos adjacent even/odd values must be equal")
+        if not torch.equal(sin[:, 0::2], sin[:, 1::2]):
+            raise ValueError("rope_sin adjacent even/odd values must be equal")
     if arguments["w_qb_dscale"] is None:
         raise ValueError(_W_QB_DSCALE_ERROR)
-    scale = arguments["w_qb_dscale"].detach().cpu().float()
-    if bool((scale < 0).any()):
+    scale = _host_float(arguments["w_qb_dscale"])
+    if numpy is not None:
+        if bool((scale.numpy() < 0).any()):
+            raise ValueError("w_qb_dscale must be non-negative")
+    elif bool((scale < 0).any()):
         raise ValueError("w_qb_dscale must be non-negative")
-    for name in ("norm_weight_qa", "norm_weight_kv", "rope_sin", "rope_cos",
-                 "w_qb_dscale"):
-        value = arguments[name].detach().cpu().float()
-        if not bool(torch.isfinite(value).all()):
+
+    def check_finite(name, value):
+        finite = (numpy.isfinite(value.numpy()).all() if numpy is not None
+                  else torch.isfinite(value).all())
+        if not bool(finite):
             raise ValueError(f"{name} must contain only finite values")
+
+    check_finite("norm_weight_qa", _host_float(arguments["norm_weight_qa"]))
+    check_finite("norm_weight_kv", _host_float(arguments["norm_weight_kv"]))
+    check_finite("rope_cos", cos)
+    check_finite("rope_sin", sin)
+    check_finite("w_qb_dscale", scale)
 
 
 def _arguments(x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
@@ -297,16 +361,11 @@ def _check_out(out, qr_out, x, q_head_num=DEFAULT_HEAD_NUM):
 def _impl(x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
           rope_sin, rope_cos, cache_index, kv_cache, w_qb_dscale,
           out=None, qr_out=None, *, rms_norm_eps=RMS_NORM_EPS_DEFAULT,
-          q_head_num=DEFAULT_HEAD_NUM, backend=None, kernel_id=None):
-    """Eager dispatch shared by the functional and out torch declarations.
-
-    The kernel always scatters the computed KV rows into ``kv_cache`` and
-    returns ``(q_output, qr)``. ``w_qb_dscale`` is rejected here when ``None``
-    so direct Torch callers get the same contract error as the public facade.
-    """
+          q_head_num=DEFAULT_HEAD_NUM, backend=None, kernel_id=None, validate=True):
+    """Eager dispatch shared by the functional and out torch declarations."""
     from flashinfer.operators.runtime import allocate_output
-    from flashinfer.runtime import build_signature, current_hardware, dispatch
-    from flashinfer.runtime.runner import run_selected
+    from flashinfer.runtime import build_signature, current_hardware
+    from flashinfer.runtime.runner import resolve_operator_runner
 
     if w_qb_dscale is None:
         raise ValueError(_W_QB_DSCALE_ERROR)
@@ -314,7 +373,8 @@ def _impl(x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
         x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
         rope_sin, rope_cos, cache_index, kv_cache, w_qb_dscale,
         rms_norm_eps, q_head_num)
-    validate_values(arguments)
+    if validate:
+        validate_values(arguments)
     invocation = infer(arguments, None)
     if out is None:
         out = allocate_output(invocation.outputs[0])
@@ -322,12 +382,18 @@ def _impl(x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
         qr_out = allocate_output(invocation.outputs[1])
     _check_out(out, qr_out, x, q_head_num)
     tensors = invocation.inputs + (out, qr_out)
-    request = build_signature(
-        OP, tensors, inference=invocation.inference,
-        specializations={"tensor_contract": "supported"})
-    decision = dispatch(
-        request, current_hardware(), backend=backend, kernel_id=kernel_id)
-    run_selected(decision.kernel_id, *tensors, **invocation.attributes)
+
+    def request():
+        return build_signature(
+            OP, tensors, inference=invocation.inference,
+            specializations={"tensor_contract": "supported"})
+
+    # Deferred signature creation lets repeated graph/eager launches reuse the
+    # runtime dispatch cache without rebuilding host-only metadata each time.
+    _, runner = resolve_operator_runner(
+        OP, tensors, invocation.attributes, request,
+        backend=backend, kernel_id=kernel_id, hardware=current_hardware())
+    runner(*tensors, **invocation.attributes)
     return out, qr_out
 
 
@@ -444,6 +510,7 @@ OPERATOR = OperatorDefinition(
         "must be finite and > 0. BF16 materialization points and INT8 dynamic "
         "quantization are frozen. T is in [1,65536] and each call is one "
         "launch. The public torch declaration lists kv_cache as a mutated "
-        "argument. Graph capture is not declared."
+        "argument. After eager validation, use validate=False for graph "
+        "capture/replay."
     ),
 )
