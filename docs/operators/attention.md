@@ -13,7 +13,7 @@
 | MLA sparse | `sparse_flash_attention` | Ascend910B/Ascend910C 共用 arch22、本仓 AOT-only；没有同 op 的 CANN/Triton 生产实现 |
 | C4A4 分页 GQA | `quant_flash_attn_metadata`、`quant_flash_attn` | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现 |
 | 分组 QKV 重排 | `permute_qkv(q, k, v, split_size)` | Ascend910B/Ascend910C，arch22 向量核 AOT |
-| IndexerPrologue QW | `indexer_prologue_qw`（caller-prequantized INT8 NZ） | Ascend910B/Ascend910C，单 mixed launch；只做 activation DynamicQuant，weight 由调用方预先量化并提供 FP32 scale |
+| IndexerPrologue QW | `indexer_prologue_qw`（dense BF16） | Ascend910B/Ascend910C，单 mixed launch；activation/weight DynamicQuant 均在 launch 内完成 |
 | IndexerPrologue K | `indexer_prologue_k` | Ascend910B/Ascend910C，单 mixed launch；原地更新调用方的独立-strided key/scale cache，返回 `None` |
 
 普通 single 的 auto 会读取全局默认，普通 batch Tensor 的非 reference plan 分支固定请求 cann；它们不是任意后端的统一占位接口。完整规则见 [后端路由](../concepts/backend-routing.md)。
@@ -73,15 +73,15 @@ A2/A3 使用相同公共接口与 runner，910B 包含各自的冻结原生产�
 
 ## arch22 IndexerPrologue
 
-Caller-prequantized QW 接口为：
+Dense QW 接口为：
 
 ```python
-q, q_descale, weights = flashinfer.indexer_prologue_qw(
-    x, qr, wq_b_nz, wq_b_scale, w_w, rope_sin, rope_cos, softmax_scale=128 ** -0.5,
+q, q_scale, w = flashinfer.indexer_prologue_qw(
+    x, qr, w_qb, w_w, rope_sin, rope_cos, softmax_scale=128 ** -0.5,
 )
 ```
 
-`x[T,5120]` 支持连续 BF16/FP16 ND，`qr[T,1280]` 与 `w_w[32,5120]` 为连续 BF16 ND；`wq_b_nz[1280,4096]` 为调用方预量化的 INT8 物理 FRACTAL_NZ，`wq_b_scale[4096]` 为 FP32 ND，RoPE 表为 FP32 `[T,64]`。返回 INT8 `q[T,32,128]`、FP16 `q_descale[T,32]` 和 FP32 `weights[T,32]`。activation DynamicQuant、量化矩阵乘、RoPE、W projection 和 query quantization 均在同一次 mixed launch 内完成，不再执行 dense BF16 weight quant，也不提供 prepare-weight helper。W Matmul 保持 BF16；FP16 `x` 在 runner 内显式执行一次额外的 BF16 cast，Post 将 BF16 `wb` 转 FP32、乘 `softmax_scale/sqrt(32)` 后直接写 FP32 `weights`。
+`x[T,5120]`、`qr[T,1280]`、`w_qb[4096,1280]`、`w_w[32,5120]` 为连续 BF16 ND；RoPE 表为 FP32 `[T,64]`。返回 INT8 `q[T,32,128]`、FP16 `q_scale/w[T,32]`。activation/weight DynamicQuant、量化矩阵乘、RoPE、W projection 和 query quantization 均在同一次 mixed launch 内完成。
 
 K 的 rich mutation 接口为：
 
